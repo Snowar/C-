@@ -1,0 +1,33 @@
+# C++ build artifacts
+*.o
+*.obj
+*.a
+*.lib
+*.so
+*.dll
+*.exe
+*.out
+*.pdb
+*.ilk
+*.idb
+*.d
+*.gch
+*.pch
+
+# Build directories
+build/
+build-*/
+cmake-build-*/
+Debug/
+Release/
+x64/
+x86/
+.vs/
+.vscode/
+.idea/
+
+# CMake
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+Makefile
