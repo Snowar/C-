@@ -1,0 +1,493 @@
+================================================================================
+Snowar Music 问题文档（问题记录 / 技术决策 / 风险清单）
+配套文档：设计文档.txt
+使用方式：新问题按文末模板追加编号（ISSUE-xxx），解决后填写原因与验证方式。
+================================================================================
+
+一、环境探测结论（2026-12-24，本机 MSYS2 MinGW64）
+--------------------------------------------------------------------------------
+- Qt 6.12.1（C:/Users/dream/msys64/mingw64）：已装模块 Core / Gui / Widgets / Svg /
+  Network / Sql / Concurrent / Test / Xml；插件含 qwindows、qsqlite、qsvg、qjpeg、
+  qschannelbackend 等；**未安装 Qt Multimedia**，且 mingw64 仓库无对应包
+  （pacman 仓库中只有 ucrt64 / clangarm64 的 qt6-multimedia）。
+- 工具链：g++ 16.2、CMake 4.5.2、Ninja 1.13.2、windeployqt 可用；winmm / dwmapi 可用。
+- 网络：iTunes Search API 可达（HTTP 200，https://itunes.apple.com/search）；
+  GitHub raw、Deezer API 在本机网络下超时/不可达（000）。
+- 补充（MP3/NCM 需求阶段实测）：
+  * Windows Media Foundation 可用：IMFSourceReader 能把 MP3（44.1kHz 双声道，
+    解出 16 位 PCM）与 iTunes 30s preview.m4a 正常解码；链接库 mfplat / mfreadwrite /
+    mfuuid / ole32 在 MinGW64 下齐全，需 -municode（测试程序）或正常 main。
+  * BCrypt（bcrypt.dll / bcrypt.h）可用，可做 AES-128-ECB。
+  * fastly.jsdelivr.net 可达（raw.githubusercontent.com 不可达）。
+  * 用户系统“音乐”目录被重定向到 E:\CloudMusic\VipSongsDownload（网易云下载目录，
+    内含真实 .ncm 文件），导入对话框默认起始目录即此，方便用户直接选歌。
+- 补充（歌词/逐字歌词阶段实测）：
+  * 用户打通 GitHub 渠道后：github.com 与 api.github.com 可达（可用 contents API 拉取
+    参考源码），raw.githubusercontent.com 仍不可达（000）。已用 API 拉取
+    taurusxin/ncmdump 的 cipher.cpp / reader.cpp 交叉核对了 NCM 解密实现（完全一致）。
+  * 网易云公开接口可达：搜索 `https://music.163.com/api/search/get/web?s=…&type=1`，
+    歌词 `https://music.163.com/api/song/lyric?id=…&lv=-1&…&yv=-1&ytv=-1&lrcType=1`
+    （带普通浏览器 UA + Referer 即 200），返回 yrc.lyric 为逐字时间轴。
+
+二、问题 / 决策记录
+--------------------------------------------------------------------------------
+[ISSUE-001] 缺少 Qt Multimedia，无法使用 QMediaPlayer —— 已解决（方案替换）
+  现象：CMake find_package(Qt6 COMPONENTS Multimedia) 失败；本机无该模块。
+  排查：① 试 MCI（mciSendString）：WAV(type waveaudio) 可 open/play/pause/seek/position，
+        但 `setaudio ... volume` 对 waveaudio 设备报错（音量不可控）；m4a(type mpegvideo)
+        与 m4a(不指定 type) 均 open 失败（MCI 无法识别/解码）。
+        ② 试下载单文件 mp3 解码器 dr_mp3：GitHub raw 不可达。
+        ③ 试确认 MSYS2 仓库 qt6-multimedia：mingw64 无包，换 ucrt64 需重装整套 Qt，代价大。
+  决策：自研 WaveOutPlayer（winmm waveOut API），直接播 16 位 PCM WAV；
+        音量采用软件缩放（样本 × volume/100），完全独立于系统音量；进度用
+        waveOutGetPosition(TIME_SAMPLES) 轮询（40ms）。
+  代价：本地播放仅支持 16 位 PCM WAV；不支持 mp3/m4a。
+  验证：6 首合成 WAV 播放、暂停、seek、音量、播完自动下一首全部实测通过。
+  后续：ISSUE-018 已用「Media Foundation 解码 + waveOut 播放」补上 MP3/FLAC/M4A/NCM。
+
+[ISSUE-018] 需求变更：导入的音频需支持 MP3 与 NCM（网易云加密音乐）—— 已解决
+  需求：用户明确提出「导入的音频格式得包含 MP3、ncm 格式」。
+  方案：新增 MediaDecoder 统一解码层 + NcmDecoder 解密模块，播放器只接收 16 位 PCM：
+        · MP3/FLAC/M4A/AAC → Windows Media Foundation SourceReader（系统解码器）；
+        · NCM → 自研解密还原内层音频（通常是 mp3/flac）→ 写临时文件 → 走上面同一条解码路；
+        · WAV 保留内置解析器（快），非 16 位 WAV 回退 Media Foundation。
+  代码：src/core/NcmDecoder.{h,cpp}、src/core/MediaDecoder.{h,cpp}；
+        WaveOutPlayer::load(path) 改为 loadPcm(pcm, sampleRate, channels)；
+        PlayerEngine::startCurrent 改为 decode → loadPcm；
+        LibraryPages 导入过滤与校验改用 MediaDecoder::inspect；
+        CMake 链接 bcrypt / mfplat / mfreadwrite / mfuuid / ole32。
+  验证：自测程序 39 项全过（WAV/MP3/NCM 往返/真实 NCM）；真实样本《为你诞生的宇宙》.ncm
+        解密 7.6MB、解码 190.4s；界面导入后在列表显示元数据并可正常播放。
+
+[ISSUE-019] NCM 封面帧有两种布局，旧读法在新文件上会把填充当音频 —— 已按新规范兼容
+  背景：经典 ncmdump 读法是 CRC(4)+跳过 5 字节+封面长度(4)+封面数据；2025 年后下载的
+        文件出现「封面帧总长(cover_frame_len)」大于「实际图片长度(image_len)」，
+        image_len 甚至为 0，帧内预留约 7~8KB 填充。若按旧读法直接跳过 image_len 字节，
+        音频起点会提前，后续异或全部错位（解出随机字节）。
+  资料：经检索对照多份独立文档（ncm2mp3 参考、NcmDecoder.java、52pojie 逆向记录），
+        确认经典布局实为：CRC32(4) + 封面版本(1) + cover_frame_len(4) + image_len(4) +
+        image + (cover_frame_len - image_len) 填充 + 音频。
+  实现：parseHeader 统一采用新读法，旧文件因 image_len == cover_frame_len 自然兼容；
+        校验 image_len <= cover_frame_len，防损坏/新变体导致越界。
+  验证：自测构造“旧布局”（image_len == cover_frame_len）与“新布局”（image_len=0、
+        cover_frame_len=8192）两份 NCM，解密出的音频均与原 MP3 逐字节一致。
+
+[ISSUE-020] NCM 音频密钥流不是标准 RC4 的 PRGA —— 按变体公式实现并交叉验证
+  说明：NCM 用标准 RC4 KSA 建 256 字节 S 盒，但取流公式为固定 S 盒、256 字节周期：
+        idx=(p+1)&255; a=S[idx]; b=(a+idx)&255; K[p]=S[(a+S[b])&255]
+        音频第 p 字节明文 = 密文[p] XOR K[p & 255]。
+  实现：AudioStreamCipher::init() 建盒并预计算 256 字节密钥流，apply() 整块异或。
+  验证：与三份独立来源的公式逐项对照一致；真实 NCM 样本解出 ID3 开头的 7.6MB MP3，
+        时长 190.47s 与元数据 duration=190414ms 吻合，即公式正确。
+
+[ISSUE-021] 下载目录里的真实 NCM 路径含中文，需确认 Windows 解码路径对 Unicode 健壮
+  处理：NcmDecoder/MediaDecoder 全程使用 QString/QFile；WMF 传入
+  QDir::toNativeSeparators(path).utf16()（宽字符）给 MFCreateSourceReaderFromURL；
+  NCM 内层临时文件放在 QDir::tempPath() 且文件名为纯 ASCII（UUID），规避路径问题。
+  验证：路径 E:/CloudMusic/VipSongsDownload/Maggie_麦吉 - 为你诞生的宇宙.ncm
+        在应用内导入、播放成功；界面显示歌名“为你诞生的宇宙”、专辑“星之彼端”。
+
+[ISSUE-022] 在线试听仍不可用，但 Media Foundation 已具备 m4a 解码能力（待办）
+  现状：iTunes 的 previewUrl 为 m4a；MediaDecoder 已能解 m4a（实测 30s preview 解出 PCM）。
+  待办（未做）：在 SearchPage 中下载 previewUrl 到缓存目录，调用 playQueue 播放单曲；
+        并把“在线试听”结果纳入历史/收藏的播放逻辑。当前仍提示“不支持在线试听”。
+
+[ISSUE-002] 联网搜索可搜到歌，但在线音频无法试听 —— 已确认（降级设计）
+  现象：iTunes Search API 可达且返回 25 条结果；但 previewUrl 为 .m4a（aac），
+        本机无可用解码器（ISSUE-001）。
+  决策：联网搜索定位为“元数据检索 + 收藏”；在线歌曲点击播放/双击时 Toast 明确提示：
+        「xxx 为 iTunes 元数据，当前环境未集成在线音频解码，暂不支持试听」；
+        任何网络失败（超时 9s、非 200、JSON 异常、断网）只降级提示，不影响本地结果。
+  后续：若改用 ucrt64 Qt（含 Multimedia），previewUrl 可直接交给 QMediaPlayer 试听，
+        并把 m4a 缓存到 music/ 目录实现“本地下载”。
+
+[ISSUE-003] 无边框窗口无法拖动边缘缩放 —— 已解决
+  现象：FramelessWindowHint 窗口，nativeEvent 里 WM_NCHITTEST 返回 HTLEFT 等后，
+        鼠标能变成缩放光标但拖动无效（窗口尺寸不变）。
+  原因：无边框窗口缺少 WS_THICKFRAME 样式，Windows 不把命中结果当作可调整边界。
+  解决：showEvent 首次显示时追加 WS_THICKFRAME 并 SetWindowPos(SWP_FRAMECHANGED)；
+        nativeEvent 处理 WM_NCCALCSIZE（wParam 非 0 时返回 0）去掉系统边框占用；
+        WM_NCHITTEST 按物理像素（frameGeometry × devicePixelRatioF）判定 6px 边缘和四角。
+  验证：右边缘向左拖 120px，窗口宽度 1260→1140；最大化/还原/拖动仍正常。
+
+[ISSUE-004] 无边框窗口直接用 showMaximized 可能覆盖任务栏 —— 已规避
+  决策：不自建系统最大化，改为“自定义最大化”：记录 m_normalGeo 后
+        setGeometry(QScreen::availableGeometry())；还原时恢复 m_normalGeo。
+  验证：2560×1440 屏幕（任务栏高 48）下最大化窗口为 (0,0,2560,1392)，不盖任务栏；
+        再次点击还原回原位置尺寸 (40,40,1180,870)。
+
+[ISSUE-005] Win11 圆角与自定义最大化冲突 —— 已解决
+  问题：不透明无边框窗口默认方角；开启 DWM 圆角后，自定义最大化铺满屏幕时四角会被切圆。
+  解决：dwmSetWindowAttribute(DWMWA_WINDOW_CORNER_PREFERENCE=33)，
+        普通态 DWMWCP_ROUND(2)、自定义最大化态 DWMWCP_DONOTROUND(1)。
+  备注：Win10 上该调用静默失败，不影响功能。
+
+[ISSUE-006] 换肤弹层与播放列表弹层的圆角卡片背景透出下层页面 —— 已解决
+  现象：ThemePopup / QueuePopup 使用 Qt::Popup + WA_TranslucentBackground 后，
+        QSS 的 QFrame 背景未按预期填充，弹层下方文字可见。
+  解决：两处弹层各自重写 paintEvent，用 QPainter 绘制圆角矩形（card 填充 + border 描边），
+        并从全局 QSS 中移除对应 QFrame 规则，避免双重绘制。
+
+[ISSUE-007] 重启后窗口位置/大小不恢复 —— 已解决
+  现象：主题、音量、播放模式能持久化，但窗口几何每次回到居中默认。
+  原因：saveSettings 存的是 QRect（QVariant::Rect）；loadSettings 却用
+        st.value("window/geometry").toByteArray() 读取，类型不匹配得到空字节数组，
+        restoreGeometry 从未执行。
+  解决：改为读取 toRect()，校验 isValid 且不小于最小尺寸（1080×700）后 setGeometry，
+        并用“是否与任一屏幕 availableGeometry 相交”做跨屏保护；默认（无记录）居中。
+  验证：移动窗口到 (120,90)/(1260×920) 后点关闭按钮退出，重新启动窗口回到 (120,90)/(1260×920)。
+
+[ISSUE-008] 本地搜索结果混入在线歌曲元数据 —— 已解决
+  现象：第一次搜索会把在线结果 upsert 进 songs 表（为了收藏可 JOIN）；第二次搜索时
+        本地结果列表出现上次的 “Studio… · 在线” 等条目。
+  解决：SearchPage::refreshLocal 过滤 source=="online"；在线歌曲只出现在联网结果与收藏中。
+
+[ISSUE-009] 收藏列表里点击在线歌曲会误播其他本地歌曲 —— 已解决
+  现象：playQueue 会过滤无本地文件的歌曲；若选中的恰好是在线歌曲，
+        startIndex 被丢弃并回退为 0，导致播放列表第一首本地歌。
+  解决：MainWindow::startPlaylist 先判断 songs[startIndex].hasLocalFile()，
+        否则 Toast：「xxx 是在线歌曲元数据，当前环境不支持在线播放」并返回。
+
+[ISSUE-010] 在歌曲行内点击爱心后列表重建，可能销毁正在发信号的控件 —— 已防范
+  原因：favoriteToggled → Library::toggleFavorite → favoritesChanged → refreshAll，
+        同步链路会在 SongRow 的 mousePressEvent 尚未返回时就重建列表。
+  措施：SongListView::rebuildRows 删除旧行统一采用“先 hide() 再 deleteLater()”，
+        不使用 delete；鼠标事件只用到局部变量，避免访问已析构成员。
+  验证：连续点击行内爱心/播放栏爱心/收藏页爱心无崩溃。
+
+[ISSUE-011] 进度条/音量条的反馈回路与拖动抖动 —— 已解决
+  问题：positionChanged 每 40ms 回写滑块值 → valueChanged → seek；音量滑块也会被
+        volumeChanged 回写。
+  解决：SeekSlider 自绘并记录 m_dragging；拖动中只更新当前时间文本、不接收外部回写，
+        松手才 emit seekRequested(value)；外部回写使用 QSignalBlocker 屏蔽信号。
+  效果：拖动进度条不会与播放进度“打架”，滚轮不改变数值（忽略 wheelEvent）。
+
+[ISSUE-012] 拖动音量滑块时声音卡顿/重写缓冲过于频繁 —— 已解决
+  原因：waveOut 无硬件单实例音量，每次改音量都需重建缩放后的播放缓冲（reset+write）。
+  解决：WaveOutPlayer::setVolume 仅记录目标值并启动 90ms 单次防抖定时器
+        （applyVolumeNow 才真正重写缓冲）；暂停状态重写后保持暂停。
+  备注：该方式会让声音在松手后约 90ms 生效，换取拖动过程不卡顿。
+
+[ISSUE-013] 单曲循环时播放记录被刷屏 / 切歌间隙大 —— 已解决
+  解决：① Library::recordPlay 若与最近一条记录同 id 则直接忽略；
+        ② PlayerEngine 单曲循环在播完后直接 seek(0)+play()，不重新 load 文件；
+        ③ history 表以 song_id 为主键（INSERT OR REPLACE 更新时间），同首歌只保留一条。
+
+[ISSUE-014] qBound 模板类型推导编译报错 —— 已解决
+  现象：g++ 报 call of overloaded qBound<qint64>(int, qint64&, const int&) is ambiguous。
+  解决：WaveOutPlayer::frameForMs 与 PlayerBar::onPositionChanged 中显式 qint64(...) 转换。
+
+[ISSUE-015] 中文字符串在 MinGW 下的编译编码 —— 已处理
+  做法：CMake 对非 MSVC 追加 -finput-charset=UTF-8 -fexec-charset=UTF-8；MSVC 加 /utf-8；
+        源码全部 UTF-8；字符串统一 QStringLiteral。
+  验证：界面中文、提示文案、搜索“初雪”等本地匹配均正常。
+
+[ISSUE-016] 演示曲目缺失导致“空库”无法体验播放/收藏/历史 —— 已解决
+  决策：首次运行由 DemoMusic 合成 6 首轻音乐（约 21–28 秒/首，22050Hz 单声道 16 位，
+        合计约 6MB），写入 AppData/music/demo；已有文件时仅解析并复用。
+  验证：删除 snowar.db 后重启，曲库自动恢复 6 首 demo 歌曲。
+
+[ISSUE-017] 无边框窗口缺少视觉边框，浅色主题下边缘不易区分 —— 已优化
+  处理：PlayerBar/SideBar/搜索框均有 1px 主题 border；Win11 下 DWM 圆角；
+        浅色主题（晴空蓝/樱粉）对比度已逐页检查。
+
+[ISSUE-023] 需求：歌词显示（点进歌曲同步显示）+ 最小化时的歌词悬浮窗 + 播放控制 —— 已实现
+  需求：播放时点进歌曲查看同步歌词；最小化主窗口后出现悬浮窗，可看歌词/歌名，并能上一首、
+        下一首、暂停/播放。追加："歌词要细致每个字对应，类似 QQ 音乐那种"。
+  方案：
+    · core/Lyrics：歌词模型（LyricLine + QList<LyricWord>），解析经典 LRC、网易云 JSON 行、
+      YRC 逐字、QRC 明文、增强 LRC(A2)；.yrc 优先于 .lrc；UTF-8→GBK 回退。
+    · core/LyricsService：内存/磁盘缓存 + 同目录 sidecar + 异步联网逐字歌词（YRC）升级；
+      m_tried/m_inflight 去重，只对缺逐字时间轴的歌曲发起一次；8s 超时、失败静默。
+    · ui/LyricPaint：filledWidthPx 统一计算已唱像素宽度（逐字按字起止+字内比例；行级按行时间线性）。
+    · ui/LyricsWidget：当前行先整行画次要色，再按 filledWidthPx 裁剪用主题色重画 → 卡拉 OK
+      式逐字填充；换行平滑滚动；点击行 seek。
+    · ui/pages/LyricsPage：大封面 + 信息 + LyricsWidget；播放栏歌词按钮/封面/歌名点击进入。
+    · ui/LyricsFloatWindow + SweepLabel：主窗口最小化时析出（Qt::Tool 置顶无边框不占任务栏），
+      显示封面/歌名/歌手/逐字当前行/下一句/进度细条 + 上一首/播放暂停/下一首/返回主窗口。
+    · Song.neteaseId + Library 表 netease_id 列（NCM 元数据 musicId），供 YRC 直查。
+  验证：见设计文档“验证记录”17~21；截图确认“能”“考”等单字左绿右灰的逐字填充。
+
+[ISSUE-024] 真实 .lrc 不是纯经典格式：网易云 JSON 行与 [mm:ss.xxx] 行混排 —— 已兼容
+  现象：用户的《为你诞生的宇宙.lrc》(2035B, UTF-8) 前 4 行是
+        {"t":0,"c":[{"tx":"作词: "},{"tx":"南羽"}]} 这类逐行 JSON，后面才是 [00:00.423]…
+  解决：Lyrics::fromText 逐行判断：以 { 开头的行走 JSON 解析（t 毫秒 + c[].tx 拼接），其余走
+        经典标签/ YRC / A2 分支；统一按 timeMs 稳定排序。真实文件解析出 43 行、0~189579ms。
+  验证：自测用例覆盖混排行数与各时间点 indexAt；界面歌词页滚动正确。
+
+[ISSUE-025] “逐字到每个字”需要逐字时间轴，但本地 .lrc 只有行级时间 —— 已解决（联网 YRC + 行级回退）
+  方案：三层数据源
+    1) 本地 .yrc / .lrc（含 YRC/QRC/A2 格式时直接逐字；演示曲自动生成 .yrc）；
+    2) 联网：本地无逐字时间轴时，用 song.neteaseId 直查歌词接口；无 ID（如旧导入的本地歌曲）
+       则 search?s=歌名 歌手 取候选，用元数据时长 ±2.5s 过滤后再拉歌词；
+       yrc.lyric 解析出逐字时间轴才采用，写磁盘缓存 lyrics/<sha1>.lrc，并 emit lyricsAvailable；
+    3) 回退：只有行级时间时，按 本行起点→下一行起点（≤8s）线性铺满整行（逐字视觉但时间为均分）。
+  验证：真实歌曲自动走了“无 ID→搜索→时长匹配 190414ms→YRC 43 行全逐字”，缓存文件 6080B；
+        第二次进入直接命中缓存；界面来源文案由“行级”变为“逐字歌词（卡拉 OK 同步）”。
+
+[ISSUE-026] 悬浮窗与最小化时机 / 层级 / 返回主界面 —— 已解决
+  要点：
+    · 检测最小化：MainWindow::changeEvent(WindowStateChange) 判断 isMinimized()，
+      用 QTimer::singleShot(0) 等状态稳定后再 showFloating()；还原/最大化时不弹（隐藏悬浮窗）。
+    · 悬浮窗用 Qt::Tool | FramelessWindowHint | WindowStaysOnTopHint 且 parent=nullptr：
+      不占任务栏；避免被主窗口最小化连带隐藏；MainWindow 析构时显式 delete。
+    · 关闭主窗口时先 hide 悬浮窗；从任务栏还原（ShowWindow(SW_RESTORE)）也会触发 changeEvent
+      自动隐藏；悬浮窗“返回主窗口”按钮/双击 → showNormal()+raise()+activateWindow()。
+    · 位置：QSettings float/pos，showFloating 时校验矩形是否完全落在某屏幕可用区，否则回退到
+      鼠标所在屏（或主屏）右下角；拖动松手后保存。
+  验证：最小化后 404×164 悬浮窗出现在 (2127,1199)@2560×1440；拖动 (-320,-180) 位置正确；
+        用 ShowWindow(SW_RESTORE) 模拟任务栏还原后悬浮窗消失、主窗恢复。
+
+[ISSUE-027] 悬浮窗（透明置顶顶层窗）上的子控件样式与打印/截图 —— 已处理
+  说明：悬浮窗是 parentless 顶层窗口，不继承 MainWindow 的 setStyleSheet，故标题/歌手/下一句
+        用行内样式按当前主题色设置，背景/进度条/逐字行用自绘（paintEvent），并连接
+        ThemeManager::themeChanged 单独刷新。
+  测试：PrintWindow(PW_RENDERFULLCONTENT) 截取分层窗口正常得到 404×164；与全屏截屏核对一致。
+
+[ISSUE-028] 旧数据库缺少 netease_id 列 —— 已解决（启动自动迁移）
+  原因：新增 Song.neteaseId 需持久化。旧 snowar.db 的 songs 表没有该列。
+  处理：CREATE TABLE IF NOT EXISTS 带新列；启动时 PRAGMA table_info(songs) 检查，缺列则
+        ALTER TABLE songs ADD COLUMN netease_id TEXT DEFAULT ''；kSongCols/upsert/readSong 同步扩展。
+  验证：用户现有库（含已导入真实 NCM、无 netease_id 值）升级后正常启动；新导入 NCM 时
+        musicId 写入；该旧记录无 ID 时歌词走搜索匹配路径成功。
+
+[ISSUE-029] 联网歌词/搜索接口的稳定性与合规注意 —— 已加约束
+  说明：歌词来源为网易云公开接口（未登录、带普通 UA）；只用于按需拉取单曲歌词，不做批量抓取。
+  措施：同一歌曲只请求一次（成功/失败均记入 m_tried）；8 秒超时；失败静默不影响播放；
+        结果落盘缓存避免重复请求；不下载音频、不绕过任何付费/会员内容。
+  风险：接口若变更/限流，最坏情况退化为本地行级歌词（按行时间均匀扫过），功能不崩溃。
+
+[ISSUE-030] 需求：导入方式简化（拖拽 / 自动扫描 / 手动扫描）+ 导入歌曲自动带歌词 —— 已实现
+  需求原文："那么我怎么导入歌曲还能有歌词,导入方式能不能简化?不能算了"
+  原状：只有「导入本地音乐」文件对话框；歌词只认与音频完全同名的 .lrc/.yrc；
+        文件名「歌手 - 歌名.mp3」不解析，联网歌词搜索会带上占位歌手“本地导入”。
+  处理：新增 core/MediaImport（collectAudioFiles / importFiles / scanMusicLocation /
+        resolveTitleArtist），四个入口共用：启动 400ms 后自动扫描音乐目录、
+        「本地下载」页「＋ 导入本地音乐」与「扫描音乐目录」按钮、主窗口拖拽任意文件/文件夹
+        （setAcceptDrops + dragEnter/dragMove/drop → 切到本地下载页 + Toast 结果）。
+        文件名「歌手 - 歌名」拆分歌名/歌手；Lyrics::loadForSong 增加按歌名匹配不同名歌词；
+        LyricsService 搜索时占位歌手不参与关键词（详见设计文档 7.8）。
+  验证：设计文档验证记录 22)~26)。
+
+[ISSUE-031] 自动扫描测试污染用户曲库/音乐目录的风险 —— 已规避
+  说明：验证启动自动扫描需往系统「音乐」目录放测试文件，而本机该目录被重定向到用户真实的
+        网易云下载目录（E:\CloudMusic\VipSongsDownload），不能直接写入测试数据。
+  处理：MediaImport::musicDirectory() 支持 SNOWAR_MUSIC_DIR 环境变量覆盖；测试时指向临时目录，
+        全程不碰真实音乐目录；测试前备份 snowar.db，结束后恢复备份、对比 lyrics 缓存无新增、
+        删除临时文件与 build-tests；再以正常配置启动确认曲库无重复导入。
+  验证：恢复后曲库 7 首（6 演示 + 1 本地 NCM），正常启动后仍为 7 首。
+
+[ISSUE-032] 拖拽导入无法用脚本合成 OLE 拖放 —— 部分验证
+  说明：Qt Windows 拖放走 OLE（IDropTarget），不像鼠标点击那样可由脚本模拟；
+        自动化验证覆盖了共享导入管线（Snowar_ImportSelftest 20 项 + 扫描按钮/歌词随行界面实测）。
+  措施：dragEnter/dragMove 仅接受含本地 URL 的拖放；drop 统一走 importExternalPaths →
+        MediaImport::collectAudioFiles/importFiles，与按钮/扫描为同一条已验证代码路径；
+        没有可导入音频时 Toast 明确说明支持的格式。如需闭环可人工拖拽一次确认。
+
+[ISSUE-033] 歌词文件与音频不同名时无法显示歌词（如「歌名.lrc」「歌手 - 歌名.lrc」） —— 已解决
+  原因：Lyrics::loadForSong 只按音频 completeBaseName 拼接 .yrc/.lrc。
+  处理：同名查找失败后在同目录按歌名匹配：完全等于歌名(3) > 「歌手 - 歌名」(2) > 「歌名 - 歌手」(1)；
+        同目录 .yrc 命中优先（逐字）；歌名过短(<2) 或无命中返回空，不误用无关歌词。
+  验证：Snowar_LyricsSelftest 新增 4 项全过；界面播放导入的《晴天》（音频名与 lrc 不同名）
+        歌词页显示 3 行并高亮当前行。
+
+[ISSUE-034] 需求：给导入的歌曲加删除指令 + 不引用外部文件，做一个专门的文件夹存放导入的歌曲 —— 已实现
+  需求原文："导入的歌曲加一个删除指令,其次你为什么不做一个文件夹直接存储歌曲,把导入的歌曲存进去,这样更加合理"
+  处理：
+    · 新增歌曲文件夹 `%APPDATA%/Snowar/Snowar Music/library/`：导入时把音频复制进去（不移动、
+      不动原始下载文件），同名同内容复用归档副本、同名不同内容自动加序号；同时把匹配到的歌词
+      复制为「归档音频同名 .lrc/.yrc」。曲库记录改指向归档副本，新增 songs.source_path 记录来源。
+      界面新增「歌曲文件夹」按钮（资源管理器打开）和右键「打开歌曲所在文件夹」。
+    · 旧版导入记录（直接引用外部路径）启动时由 adoptLegacyImports 自动归档迁移，保留原 id（收藏/历史不断链）。
+    · 删除指令：本地导入歌曲行右侧垃圾桶按钮 + 右键「删除本地歌曲…」→ 确认框（默认取消）→
+      removeLocalSong 从 songs/favorites/history 移除并删除 library 内的归档音频与同名歌词；
+      PlayerEngine::removeFromQueue 同步从播放队列移除（正在播放则停止并清空当前）。
+      安全边界：只删除 library 目录内的文件，外部原始文件绝不触碰。
+  验证：ImportSelftest 40 项全过；界面实测删除测试歌（含播放中删除）通过，详见设计文档 27)~31)。
+
+[ISSUE-035] 删除导入歌曲后，原始文件仍在音乐目录里，下次自动/手动扫描又把它重新导入 —— 已解决
+  原因：扫描按“曲库是否已有该来源”判断，删除后记录没了，来源文件就是“新歌”。
+  处理：新增 SQLite 表 ignored_sources(path PRIMARY KEY)。删除本地歌曲时把来源路径（sourcePath，
+        旧记录回退 filePath，规范为小写 clean 路径）写入；自动扫描（启动 / 扫描按钮，skipExisting=true）
+        跳过忽略来源；手动导入（对话框/拖拽，skipExisting=false）会移除忽略并重新归档。
+  验证：自测覆盖“删除→自动扫描忽略→手动导入解除忽略”；界面删除两首测试歌后点扫描 →
+        Toast“音乐目录里没有发现新歌”，曲库保持 9 首（原始 WAV 仍在临时音乐目录）。
+
+[ISSUE-036] 旧数据迁移把演示曲也复制进了歌曲文件夹（条件过宽） —— 已修复
+  现象：首次运行带迁移的版本后，library/ 里多出 track_01..06.wav/.lrc/.yrc，曲库中 6 首演示曲的
+        file_path 被改到 library/，source_path 记成了 music/demo 路径。
+  原因：adoptLegacyImports 遍历 lib->localSongs()（= file_path 非空，包含 source='demo'），
+        只排除了空路径，未限定 source == "local"。
+  修复：迁移循环开头加 `if (s.source != "local") continue;`；修复现场数据（6 首演示曲 file_path 还原为
+        music/demo/track_0X.wav、source_path 清空），删除 library/ 中误复制的演示曲副本；
+        补充回归用例“非 local 来源（演示曲等）不会被迁移进歌曲文件夹”。
+  验证：修复后重启不再迁移演示曲，library/ 仅保留真实导入歌曲的归档文件；ImportSelftest 全过。
+
+[ISSUE-037] 旧版本导入的《アイドル》原文件夹已不存在（源文件被移动/删除） —— 已知限制
+  现象：曲库中该记录 file_path 指向 `E:/Desktop/新建文件夹 (2)/YOASOBI - アイドル.ncm`，启动迁移发现
+        该目录已不存在，无法归档；播放会提示找不到音频文件。旧版本仅保存路径、未归档副本，无法追回。
+  处理：迁移保留原记录不阻断启动；用户可用新增的删除指令移除该失效条目（只删记录、不动任何文件），
+        若仍保有源文件可重新导入/下载——新版本导入会立即归档到歌曲文件夹，后续源文件再变动也不影响。
+  预防：此后导入均归档副本；只有当新版本导入后用户手动清空 library 目录才会回到失效状态。
+
+[ISSUE-038] 需求：内置的几首演示音频也要能删除，且用户明确不需要「恢复演示曲」功能 —— 已实现
+  需求原文："你应该保证内置的几首音频也能删除"；随后补充"不需要恢复演示曲这个功能'"
+  原状：垃圾桶/右键删除仅对 source=local 显示；且 DemoMusic::ensureLibrary() 每次启动都会补齐
+        缺失演示曲并 upsert 回曲库，即使删掉记录/文件，重启也会“复活”。
+  处理：
+    · SongListView 可删除条件扩为 source==local || source=="demo"；
+      CollectionPage 确认框按来源区分标题/文案（「删除内置演示曲」说明删生成文件且之后不再生成）。
+    · MediaImport::removeLocalSong：demo 来源仅当路径位于 AppData/music/demo 内时删除
+      track_XX.wav/.lrc/.yrc，并把 id 写入新表 removed_builtin（不写 ignored_sources）；
+    · MainWindow 启动：DemoMusic::ensureLibrary(m_lib->removedBuiltinIds())，跳过已删 id
+      （不合成文件、不返回），保证重启不重建；
+    · 按用户要求**不做**恢复入口：曾短暂实现过「恢复演示曲」按钮 + clearRemovedBuiltins，
+      已整体移除（含 DemoMusic::trackCount）；仅保留数据层 removed_builtin 以持久化删除结果。
+  验证：ImportSelftest 44 项全过（新增演示曲删除/文件删除/removed_builtin/不污染 ignored_sources）；
+        界面实测删《初雪》：列表 8 首、track_01.* 删除、toast 正常；重启后仍 8 首且未重建；
+        最后清空测试产生的 removed_builtin 并重启，初雪按缺失补回，恢复 9 首，应用运行中。
+
+[ISSUE-039] 需求：歌曲直接存储到软件文件夹，方便管理（不再只放 AppData） —— 已实现
+  需求原文："歌曲你不能直接存储在这个软件的文件夹中吗？这样子也方便之后的管理啊。"
+  原状：数据（snowar.db / library / music/demo / lyrics）固定在 %APPDATA%/Snowar/Snowar Music，
+        用户不便在工程或软件目录中直接查看/备份。
+  处理：新增 core/AppPaths：
+        · dataRoot 解析优先级：SNOWAR_DATA_DIR 环境变量 → 软件文件夹 → AppData 回退；
+          软件文件夹：开发布局取 exe 上级含 CMakeLists.txt 的工程根目录（删 build 不丢歌），
+          部署布局取 exe 所在目录（便携）；目录不可写时回退 AppData。
+        · dbPath/libraryDir/demoDir/lyricsDir 全部由 dataRoot 派生；DemoMusic::dataRoot、
+          MediaImport::libraryDirectory、LyricsService::cacheDir 统一改走 AppPaths。
+        · migrateLegacyDataIfNeeded()：新根无 snowar.db 且旧 AppData 有数据时，复制 db(+wal)、
+          library、music、lyrics 到新根，并改写 songs.file_path/source_path 与 ignored_sources.path
+          中的旧根前缀；旧 AppData 原样保留为备份（不删除）；完成后 Toast 提示已迁移。
+        · .gitignore 追加 /library/ /music/ /lyrics/ /snowar.db /snowar.db-*。
+  验证：见设计文档 7.9 与验证 34)；ImportSelftest 45/45（SNOWAR_DATA_DIR 隔离数据根）。
+
+[ISSUE-040] 需求：把歌曲文件夹做成“可直接往里拖歌”的曲库本体（用户选择方案 1A 2A 3C 4B） —— 已实现
+  需求原文："可不可以直接放一个文件夹用来存储歌曲？导入的时候直接把歌曲拖到文件夹中，方便后期整理"
+            经说明优劣势后用户选定：1A 自动移除 + 2A 保留网易云扫描 + 3C 实时新增/改名移出切回窗口同步 + 4B 内容指纹。
+  实现：
+    · songs 新增 file_size、content_hash（SHA1；旧库自动补列）；导入/迁移时写入，完整同步为旧记录一次性回填。
+    · MediaImport::syncLibraryFolder：新增直接入库（sourcePath 空、id=sha1(库内路径)前16）；
+      缺失记录 ↔ 新文件按 [大小+SHA1] 配对改名/移动（保留 id/收藏/历史，成对 .lrc/.yrc 自动挪新同名）；
+      1A 未匹配缺失 → 外部来源写 ignored_sources + 清理孤儿歌词 + removeSong；返回 removedIds / renamedPaths。
+    · LibraryFolderWatcher（core）：QFileSystemWatcher 递归监听 + 600ms 去抖 + size|mtime 两轮稳定 +
+      syncLibraryAdditions 仅新增；发现缺失记录时 deferred，不把改名误判为新增。
+    · MainWindow：启动同步；WindowActivate 180ms 后完整同步；手动「扫描音乐目录」连带完整核对；
+      列表同步结果 Toast；removeFromQueue / updateQueuePath 联动播放队列（新增 PlayerEngine::updateQueuePath）。
+    · 「本地下载」文案/tooltip 更新（直接拖音频进歌曲文件夹约 1 秒自动入库；改名、移入子文件夹、移出切回窗口同步）。
+  验证：ImportSelftest 61/61；界面实测直接写文件入 library → Toast「已添加《拖入测试》到曲库」；
+        改名+移入子文件夹 → 激活窗口后 Toast「更新 1 首（改名/移动）」、id 保留、歌词随迁；
+        删文件 → 激活后移除记录、清孤儿歌词、总数 6→5，测试清理后保持用户当前状态（5 首演示，空 library）。
+  已知边界：改名/移出只在下一次激活/启动/手动扫描生效；旧库首次回填需读一遍 library 音频；
+       同内容复制两份会各自成歌（仅“缺失+新增”配对）；.krc 等不支持格式忽略。
+
+[ISSUE-041] 右键菜单内执行收藏/分类操作后偶发 std::bad_alloc 进程退出 —— 已修复（悬空引用 use-after-free）
+- 现象：在推荐页右键歌曲 → 新建分类并移入 / 点选分类后，部分路径进程直接退出，stderr 报
+  `terminate called after throwing an instance of 'std::bad_alloc'`；gdb 下偶现不易复现。
+- 根因：`SongListView::showSongMenu` 最初写成 `const Song &song = m_songs.at(index)`（按引用持有列表元素）。
+  菜单动作里调用 `Library::addFavoriteCategory` / `assignFavoriteCategory` 会同步 emit `favoritesChanged()`
+  → `MainWindow::refreshAll()` → `SongListView::setSongs()` 重新分配 `m_songs` 容器；
+  随后代码继续读取 `song.title` 拼 Toast（或把 `song.id` 传给后续操作），读到的 `QString` 内部指针/长度
+  已是被新列表数据覆盖的垃圾值，长度巨大时 `QString::arg` 分配内存失败抛 `std::bad_alloc`（长度异常小时只是
+  静默失败导致“分类建了却没归类上”）。多选对话框里的 `song` 引用同源同理。
+- 修复：`const Song song = m_songs.at(index);` 改为**按值拷贝**（`showCategoryPickerDialog` 引用的也是
+  `showSongMenu` 栈上的这份值副本，整个对话框生命周期内有效）。`CollectionPage::removeSongById` 原本就已是
+  `const Song s = m_lib->song(songId)` 值拷贝，无需改动。
+- 经验：Qt 中任何跨 `model()->...` 或触发刷新信号的位置，都不要跨调用持有容器元素的引用；`QMenu::exec`、
+  模态对话框、`emit xxxChanged()` 之后都视为“容器可能已重建”。
+
+[ISSUE-042] 多选分类对话框文字/列表几乎看不见（白底浅字） —— 已修复
+- 现象：新建的多选编辑归属 `QDialog` 背景是系统白色，但说明文字与 QListWidget 条目文字继承全局深主题浅色，
+  按钮文字对比度也极低。
+- 根因：`Theme.cpp` 只给 `QMessageBox` 写了深色卡片样式（`QMessageBox { background: %card% }` 等），
+  裸 `QDialog`（含继承它的 `QInputDialog`）不在规则内，只有 `QMessageBox` 有兜底；多选列表又复用了为透明弹层
+  设计的 `QListWidget#QueueList`（background: transparent）。
+- 修复：`Theme.cpp` 新增 `QDialog`（背景 `%card%`）、`QDialog QLabel`（`%text%`，`[role="sub"]` 用 `%subText%`）、
+  `QDialog QLineEdit`、`QDialog QPushButton` 与按钮 hover 样式（放在 QMessageBox 规则之前，不覆盖其专属样式），
+  并新增 `QListWidget#CategoryPickList` 独立样式（`%input%` 底 + 边框 + 圆角 item）。
+
+[ISSUE-043] 收藏分类芯片栏在二次刷新后变空白（空间还在但按钮不显示） —— 已修复
+- 现象：首次进入收藏页芯片正常；在弹窗里修改分类归属触发 `refresh()` 后，芯片行区域变成空白。
+- 根因：分类条 `QScrollArea` 设置了 `setWidgetResizable(false)`，靠手动 `m_categoryBar->adjustSize()` 决定
+  内部容器尺寸；`refreshCategoryBar()` 每次清空子项再新建按钮并追加 `addStretch(1)` 后，`adjustSize()` 算出的
+  高度/位置异常（stretch 的 sizeHint 参与计算 + 旧按钮 `deleteLater` 尚未析构），导致芯片不在可视区内。
+- 修复：改为 `m_categoryScroll->setWidgetResizable(true)` 交由 Qt 自动适配视口宽度，给芯片设最小高度 34px、
+  重建后先 `m_categoryLayout->activate()` 并临时设 `m_categoryBar->setMinimumHeight(44)` 再 `adjustSize()` 还原。
+  实测新建分类、多选确定、删除分类后芯片栏均稳定显示且计数正确。
+
+[ISSUE-044] 删除内置演示曲后推荐/电台/音乐馆卡片曲目错位，文案首数与实际不符 —— 已修复
+- 现象：删掉《初雪》（demo:01）后演示曲只剩 5 首，推荐页 Banner 仍写“为你开场的六段旋律”、卡片副标题
+  仍写“为你挑好的 6 首开场曲”（与下方“5 首”自相矛盾）；电台卡片固定写“3 首”；推荐/电台/音乐馆卡片仍按
+  `0..5` 固定下标 `m_demoSongs.at(idx)` 取歌，删了前面的歌后所有引用它的歌单实际播放曲目都会串位。
+- 根因：曲目映射用易变的数组下标而非稳定曲目身份；展示首数与文案来自硬编码或 `defs` 静态配置。
+- 修复：新增 `DemoMusic::tracksByNumber` 按 1-based 固定曲目编号（1..6 → `demo:01..06`）取现存歌曲；
+  Banner、卡片副标题、电台首数、榜单说明全部按实际取到的歌曲数量动态生成；0 首时禁用 Banner 播放。
+
+[ISSUE-045] 换肤弹层里点击「选择背景图…」文件对话框打不开（一闪即关） —— 已修复
+- 现象：外观弹层（`Qt::Popup` 无边框弹层）点击「选择背景图…」，弹层关闭但文件选择对话框不出现，
+  `QFileDialog::getOpenFileName` 立即返回空字符串。
+- 根因：`QFileDialog` 把 `ThemePopup`（`Qt::Popup` 窗口）作为父窗口传入。模态文件框激活时 Qt 会先隐藏/关闭
+  父 `Qt::Popup`；原生 Windows 文件对话框因属主窗口被隐藏而随之立即关闭。
+- 修复：`chooseWallpaper()` 中 `QFileDialog::getOpenFileName`（以及失败时的 `QMessageBox`）父窗口一律传
+  `nullptr`，让文件对话框成为独立顶层窗口。经验：凡是从 `QMenu`、`Qt::Popup`、自定义浮层里弹出的模态对话框，
+  父窗口都不能用弹层本身。
+
+[ISSUE-046] 新建/重命名分类弹窗按钮显示英文 OK/Cancel 且禁用态过暗 —— 已修复
+- 现象：用户截图中新建分类弹窗按钮为 `OK / Cancel`（未加载 Qt 简体中文翻译插件），主按钮颜色灰暗不突出。
+- 修复：新增 `UiPrompt::text`（`src/ui/InputPrompt.h`）统一用 `QInputDialog` 对象设置
+  `setOkButtonText("确定")` / `setCancelButtonText("取消")` 替代静态 `QInputDialog::getText`；
+  Theme QSS 增加 `QDialog QDialogButtonBox QPushButton:default`（accent 主色实心）和 `:disabled` 样式。
+
+三、需求歧义与待确认项（产品决策，不阻塞当前实现）
+--------------------------------------------------------------------------------
+Q1 原文「最大化换肤」：拆分为「最大化按钮」与「换肤按钮」两个独立功能（已实现）。
+Q2 「本地下载」：目前未接入可合法下载的音频源，实现为本地音乐管理（内置演示曲 + 导入 WAV）；
+   若要真正“下载”，需接入可授权获取的音频地址（iTunes m4a 受解码与版权限制未做）。
+Q3 关闭按钮：当前为退出程序；未做“最小化到系统托盘继续播放”（可后续加 QSystemTrayIcon）。
+Q4 联网搜索数据源：当前采用 iTunes Search API（国内访问可能慢/不稳定，已做超时与降级）；
+   改用 QQ 音乐等非公开接口存在授权与合规风险，不建议。
+Q5 仅支持 WAV：已由 ISSUE-018 解决——新增 MediaDecoder（Media Foundation 解码）
+   + NcmDecoder（NCM 解密），本地导入支持 WAV / MP3 / FLAC / M4A / AAC / NCM。
+   不再需要安装 Qt Multimedia。
+
+四、已知问题与风险清单（未解决/限制）
+--------------------------------------------------------------------------------
+R1 [限制·部分已解决] 本地播放已支持：WAV（16 位 PCM 直读，其它位深回退系统解码）、
+   MP3 / FLAC / M4A / AAC（Media Foundation）、NCM（经典版，内层 mp3/flac/m4a/wav）。
+   仍不支持：OGG、APE、WMA、DTS 等；NCM 若遇到新的加密变体（密钥区前缀/布局不符）
+   会在导入时明确报错「可能是不受支持的新变体」。N 版 Windows 若无媒体功能包，
+   MP3 等解码会失败（Toast 提示），WAV 不受影响。
+R1b [限制] NCM 无完整性校验：忽略 CRC32，尾部被截断的 NCM 仍会尽量解密并播放到截断处；
+   自测已覆盖“结构截断”必须报错，但“音频尾部截断”只能靠听感/时长判断。
+R1c [风险·已缓解] 导入的歌曲现已归档到 `%APPDATA%/Snowar/Snowar Music/library/`（音频 + 同名歌词），
+   移动/删除原始下载文件不再影响播放；旧版本导入且未成功迁移（源文件已丢失）的记录仍指向原路径，
+   可用删除指令清理后重导（见 ISSUE-037）。NCM 解密仍走临时文件，不会改动用户原始 .ncm。
+R2 [风险·已解决] 原“本地音乐记录绝对路径、移动源文件即失效”的问题已由歌曲文件夹归档解决；
+   失效旧记录可用行内垃圾桶/右键「删除本地歌曲…」移除（ISSUE-034/037）。
+   注意删除只删 library 内归档副本，绝不删用户原始文件。
+R3 [风险] iTunes API 在部分网络下不可达；已通过 9 秒超时 + 失败提示降级，无本地缓存。
+R4 [限制] 歌词与拖拽导入已实现；仍未做歌单管理、快捷键（空格播放/暂停、Ctrl+←→切歌）、
+   系统托盘最小化、歌词字体/颜色自定义。
+R7 [提示] 启动自动扫描会导入系统「音乐」目录（本机为网易云下载目录）内所有受支持格式的
+   音频（.wav/.mp3/.flac/.m4a/.aac/.ncm）；不想自动导入可用 SNOWAR_MUSIC_DIR 指向专用子目录
+   （暂无界面开关）。界面删除过的来源由 ignored_sources 记住，自动扫描不再导入（手动导入可解除）；
+   如需让已删除来源重新自动扫描，目前没有界面按钮（可重新手动导入一次，或清空该表）。
+R5 [风险] WaveOutPlayer 整首 PCM 读入内存：4 分钟 44.1kHz 立体声约 42MB，超长音频
+   内存占用会明显上升（后续可改流式分段读取）。
+R6 [提示] 无音频设备机器上 waveOutOpen 可能失败，界面 Toast
+   「无法打开音频输出设备（waveOut 错误码 N）」，其余界面功能不受影响。
+
+五、新问题记录模板（追加到本文件末尾）
+--------------------------------------------------------------------------------
+[ISSUE-编号] 一句话标题 —— 状态（待排查/已定位/已解决/已规避）
+  发现时间/版本：
+  模块：（app/core/ui/pages）
+  复现步骤：
+  期望结果：
+  实际现象：（截图/日志/报错）
+  原因分析：
+  解决方案 / 规避方式：
+  回归验证：（操作 + 结果）
+  关联记录：（相关 ISSUE / commit）
+================================================================================
